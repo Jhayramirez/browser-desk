@@ -13,11 +13,13 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import Counter
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parent / "config.json"
@@ -165,15 +167,50 @@ def tick(config: dict) -> None:
         say(f"{config['vps']}: sent {len(browsers)} open, team {desktop['team'] or desktop['name'] or 'unknown'}")
 
 
+def local_processes() -> list[dict]:
+    """Name and command line of every program running on this machine."""
+    command = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | Select-Object Name,CommandLine)"
+    )
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command], capture_output=True, timeout=120, check=True
+    )
+    return json.loads(done.stdout.decode("utf-8", "replace"))
+
+
+def listening(port) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+            return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
 def check(config: dict) -> None:
+    """A short summary that is safe to share: counts and field names, no proxies or keys."""
     desktops, sessions = linken(config, "/desktops"), linken(config, "/sessions")
     print("Desktops (* = the one Linken is viewing)")
     for item in desktops:
         print(f"  {'*' if item.get('is_active') else ' '} {item.get('name')}  |  team: {item.get('team_name')}")
-    print(f"\nSessions: {len(sessions)}")
-    for item in sessions:
-        if is_open(item) or str(item.get("status") or "").lower() != "stopped":
-            print(f"  {'OPEN' if is_open(item) else 'skip'}  {item.get('status')}  |  {item.get('name')}")
+
+    opened = [item for item in sessions if is_open(item)]
+    ports = [item["debug_port"] for item in opened if item.get("debug_port")]
+    print(f"\nSessions in this desktop: {len(sessions)}")
+    print("By status:", dict(Counter(str(item.get("status")) for item in sessions)))
+    print("Counted as open:", len(opened))
+    print("  with a debug port:", len(ports))
+    print("  debug port answers on this VPS:", sum(listening(port) for port in ports))
+
+    try:
+        processes = local_processes()
+        text = "\n".join(str(p.get("CommandLine") or "") for p in processes).lower().replace("-", "")
+        here = [item for item in opened if str(item.get("uuid") or "?").lower().replace("-", "") in text]
+        print("  uuid found in a program on this VPS:", len(here))
+        print("\nMost common programs:", dict(Counter(p.get("Name") for p in processes).most_common(8)))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print("  could not read the running programs:", error)
+
     print("\nFields per session:", ", ".join(sorted({key for item in sessions for key in item})))
 
 
