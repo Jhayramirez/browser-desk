@@ -1,11 +1,11 @@
-"""Browser desk: tells 21snaps which Linken Sphere browsers are open on this VPS.
+"""Browser desk: tells 21snaps which Linken Sphere and AdsPower browsers are open on this VPS.
 
 It never opens or closes a browser. Linken only names the browsers of the desktop it is viewing,
 so the desk sometimes switches to the other desktops for a moment, and then switches back.
 
     python desk.py           run the desk
     python desk.py rename    change the VPS name or desk key, then run
-    python desk.py check     show what Linken returns, send nothing
+    python desk.py check     show what Linken and AdsPower return, send nothing
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
@@ -32,6 +33,8 @@ DEFAULTS = {
     "desk_key": "",
     "server": "https://21snaps.laravel.cloud",
     "linken_port": 40080,
+    "adspower_port": 50325,
+    "adspower_key": "",
     "every_seconds": 30,
     "refresh_hours": 6,
 }
@@ -64,10 +67,10 @@ def load_config() -> dict:
     return config
 
 
-def ask(question: str, current: str) -> str:
+def ask(question: str, current: str, optional: bool = False) -> str:
     while True:
         answer = input(f"{question}{f' [{current}]' if current else ''}: ").strip() or current
-        if answer:
+        if answer or optional:
             return answer
 
 
@@ -80,6 +83,8 @@ def setup(config: dict, rename: bool) -> dict:
         config["vps"] = ask("VPS name", "" if copied else config["vps"])[:80]
     if rename or not config["desk_key"]:
         config["desk_key"] = ask("Desk key (21snaps > Accounts > VPS desks)", config["desk_key"])
+    if rename:
+        config["adspower_key"] = ask("AdsPower API key (press Enter if you have none)", config["adspower_key"], True)
     config["desk_id"] = here
     CONFIG.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return config
@@ -289,17 +294,78 @@ def read_linken(config: dict, full: bool = False) -> tuple[dict | None, list[dic
         **home,
         "unseen": [str(d.get("name")) for d in unseen()],
         "unnamed": len(unnamed(programs, known)),
-        "scanned": full,
     }, browsers
 
 
-def send(config: dict, desktop: dict | None, browsers: list[dict]) -> dict:
+def refused(error: Exception) -> bool:
+    """Nothing is listening, so that app is not running on this VPS."""
+    return isinstance(getattr(error, "reason", error), ConnectionRefusedError)
+
+
+def adspower_port(config: dict) -> int:
+    """AdsPower writes its address to a file, because it takes another port when the usual one is busy."""
+    file = Path(os.environ.get("APPDATA", "")) / "adspower_global" / "cwd_global" / "source" / "local_api"
+    try:
+        return urllib.parse.urlsplit(file.read_text(encoding="utf-8").strip()).port or int(config["adspower_port"])
+    except (OSError, ValueError):
+        return int(config["adspower_port"])
+
+
+def adspower(config: dict, path: str) -> list[dict]:
+    headers = {"Accept": "application/json"}
+    if config["adspower_key"]:
+        headers["Authorization"] = f"Bearer {config['adspower_key']}"
+    request = urllib.request.Request(f"http://127.0.0.1:{adspower_port(config)}{path}", headers=headers)
+    with LOCAL.open(request, timeout=15) as response:
+        answer = json.loads(response.read().decode("utf-8") or "null")
+    if not isinstance(answer, dict) or str(answer.get("code")) != "0":
+        raise ValueError(str(answer.get("msg") if isinstance(answer, dict) else "") or "no clear answer")
+    data = answer.get("data")
+    rows = data.get("list") if isinstance(data, dict) else None
+    return [row for row in rows or [] if isinstance(row, dict) and row.get("user_id")]
+
+
+def read_adspower(config: dict, full: bool = False) -> tuple[list[dict], int]:
+    """The AdsPower browsers open on this VPS, and how many of them have no name yet."""
+    opened = list(dict.fromkeys(str(row["user_id"]) for row in adspower(config, "/api/v1/browser/local-active")))
+    known = load_known()
+    names = known.setdefault("adspower", {})
+    limit = 0 if full else time.time() - float(config["refresh_hours"]) * 3600
+
+    # AdsPower allows one profile lookup per second, so look up new ones first and only some per round.
+    due = [key for key in opened if key not in names and (full or TRIES[key] < 3)]
+    due += [key for key in opened if key in names and (full or names[key]["read_at"] < limit)]
+    for key in due[: 100 if full else 40]:
+        TRIES[key] += 1
+        try:
+            rows = adspower(config, f"/api/v1/user/list?user_id={urllib.parse.quote(key)}")
+        except (OSError, ValueError) as error:
+            say(f"AdsPower did not give every name: {error}")
+            break
+        profile = next((row for row in rows if str(row["user_id"]) == key), None)
+        if profile:
+            name = str(profile.get("name") or "").strip() or f"AdsPower {profile.get('serial_number') or key}"
+            names[key] = {"name": name, "group": str(profile.get("group_name") or ""), "read_at": time.time()}
+        time.sleep(1.1)
+    if due:
+        save_known(known)
+
+    browsers = [
+        {"uuid": key, "app": "adspower", "name": names[key]["name"], "desktop": {"name": names[key]["group"]}}
+        for key in opened
+        if key in names
+    ]
+    return browsers, len(opened) - len(browsers)
+
+
+def send(config: dict, desktop: dict | None, adspower_ok: bool, scanned: bool, browsers: list[dict]) -> dict:
     body = {
         "desk_id": config["desk_id"],
         "vps": config["vps"],
         "linken_ok": desktop is not None,
         "local_only": True,
-        "scanned": bool(desktop and desktop["scanned"]),
+        "adspower_ok": adspower_ok,
+        "scanned": scanned,
         "desktop": desktop,
         "browsers": browsers,
     }
@@ -323,14 +389,27 @@ def say(message: str) -> None:
 
 def tick(config: dict, full: bool = False) -> bool:
     """Report once. True when 21snaps asks this VPS for a full scan."""
+    linken_error = None
     try:
         desktop, browsers = read_linken(config, full)
     except (OSError, ValueError) as error:
-        desktop, browsers = None, []
-        say(f"Linken: {error}")
+        desktop, browsers, linken_error = None, [], error
 
+    ads, ads_unnamed = None, 0
     try:
-        answer = send(config, desktop, browsers)
+        ads, ads_unnamed = read_adspower(config, full)
+    except (OSError, ValueError) as error:
+        if not refused(error):
+            say(f"AdsPower: {error}. If it asks for an API key, close this and run rename.bat.")
+
+    # A VPS with only AdsPower is normal, so a closed Linken is not a problem there.
+    only_adspower = linken_error is not None and ads is not None and refused(linken_error)
+    if linken_error is not None and not only_adspower:
+        say(f"Linken: {linken_error}")
+
+    scanned = full and (desktop is not None or only_adspower)
+    try:
+        answer = send(config, desktop, ads is not None, scanned, browsers + (ads or []))
     except urllib.error.HTTPError as error:
         if error.code == 401:
             say("21snaps refused the desk key. Close this and run rename.bat.")
@@ -344,11 +423,17 @@ def tick(config: dict, full: bool = False) -> bool:
     if desktop is not None:
         per_desktop = Counter(f"{b['desktop']['name']} ({b['desktop']['team']})" for b in browsers)
         parts = ", ".join(f"{name}: {count}" for name, count in per_desktop.most_common())
-        say(f"{config['vps']}: sent {len(browsers)} open on this VPS. {parts}")
+        say(f"{config['vps']}: sent {len(browsers)} open in Linken. {parts}")
         if desktop["unseen"]:
             say(f"  Not read yet: {', '.join(desktop['unseen'])}.")
         if desktop["unnamed"]:
             say(f"  {desktop['unnamed']} more open here, but Linken gave no name for them yet.")
+    if ads is not None:
+        per_group = Counter(b["desktop"]["name"] or "no group" for b in ads)
+        parts = ", ".join(f"{name}: {count}" for name, count in per_group.most_common())
+        say(f"{config['vps']}: sent {len(ads)} open in AdsPower. {parts}")
+        if ads_unnamed:
+            say(f"  {ads_unnamed} more open in AdsPower, but it gave no name for them yet.")
     return bool(answer.get("scan"))
 
 
@@ -372,14 +457,20 @@ def check(config: dict) -> None:
     print("\nFields per session:", ", ".join(sorted({key for item in sessions for key in item})))
 
 
+def check_adspower(config: dict) -> None:
+    opened = adspower(config, "/api/v1/browser/local-active")
+    print(f"\nAdsPower answers on port {adspower_port(config)}. Open on this VPS: {len(opened)}")
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     config = load_config()
     if mode == "check":
-        try:
-            check(config)
-        except (OSError, ValueError) as error:
-            print(f"The check stopped (Linken port {config['linken_port']}): {error}")
+        for app, look in (("Linken", check), ("AdsPower", check_adspower)):
+            try:
+                look(config)
+            except (OSError, ValueError) as error:
+                print(f"\n{app}: {'not running here' if refused(error) else error}")
         return
 
     config = setup(config, rename=mode == "rename")
