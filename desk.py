@@ -1,6 +1,7 @@
 """Browser desk: tells 21snaps which Linken Sphere browsers are open on this VPS.
 
-It only reads Linken's local API. It never opens, closes, or switches anything.
+It never opens or closes a browser. Linken only names the browsers of the desktop it is viewing,
+so the desk sometimes switches to the other desktops for a moment, and then switches back.
 
     python desk.py           run the desk
     python desk.py rename    change the VPS name or desk key, then run
@@ -12,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -31,8 +33,12 @@ DEFAULTS = {
     "server": "https://21snaps.laravel.cloud",
     "linken_port": 40080,
     "every_seconds": 30,
+    "refresh_hours": 6,
 }
 OPEN_STATUSES = {"running", "started", "open", "warmup", "automationrunning"}
+BROWSER_ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+TRIES: Counter = Counter()
+LAST_LOOK: dict = {}
 LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -140,48 +146,144 @@ def remember(desktop: dict, sessions: list[dict]) -> dict:
     for s in sessions:
         known["sessions"][str(s["uuid"])] = {"name": str(s.get("name") or "Untitled"), "desktop": here}
     if json.dumps(known, sort_keys=True) != before:
-        fresh = KNOWN.with_suffix(".tmp")
-        fresh.write_text(json.dumps(known), encoding="utf-8")
-        fresh.replace(KNOWN)
+        save_known(known)
     return known
 
 
-def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
-    """The desktop Linken is viewing, and the browsers open on this VPS in every desktop seen so far."""
-    desktops: list[dict] = []
+def save_known(known: dict) -> None:
+    fresh = KNOWN.with_suffix(".tmp")
+    fresh.write_text(json.dumps(known), encoding="utf-8")
+    fresh.replace(KNOWN)
 
-    def active() -> dict:
+
+def read_viewed(config: dict) -> tuple[dict, list[dict], list[dict]]:
+    """The desktop Linken is viewing, its browsers, and the list of all desktops."""
+
+    def desktops() -> list[dict]:
         answer = linken(config, "/desktops")
         if not isinstance(answer, list):
             raise ValueError("Linken did not return its desktops.")
-        desktops[:] = [d for d in answer if isinstance(d, dict)]
-        return next((d for d in desktops if d.get("is_active")), {})
+        return [d for d in answer if isinstance(d, dict) and d.get("uuid")]
 
-    desktop = active()
+    def active(rows: list[dict]) -> dict:
+        return next((d for d in rows if d.get("is_active")), {})
+
+    rows = desktops()
+    desktop = active(rows)
     sessions = linken(config, "/sessions")
     if not isinstance(sessions, list):
         raise ValueError("Linken did not return its sessions.")
-    # Someone switched teams between the two reads, so the browsers could get the wrong team.
-    if active().get("uuid") != desktop.get("uuid"):
-        raise ValueError("The Linken team was just switched. Reading again next time.")
+    # Someone switched desktops between the two reads, so the browsers could get the wrong team.
+    if active(desktops()).get("uuid") != desktop.get("uuid"):
+        raise ValueError("The Linken desktop was just switched. Reading again next time.")
+    return describe(desktop), [s for s in sessions if isinstance(s, dict) and s.get("uuid")], rows
 
-    # Linken lists what the whole team has running, on every VPS. Keep only the ones on this machine.
-    sessions = [s for s in sessions if isinstance(s, dict) and s.get("uuid")]
-    viewing = {
+
+def describe(desktop: dict) -> dict:
+    return {
         "uuid": str(desktop.get("uuid") or ""),
         "name": str(desktop.get("name") or ""),
         "team": str(desktop.get("team_name") or ""),
     }
-    known = remember(viewing, sessions)
+
+
+def switch(config: dict, desktop_uuid: str) -> None:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{int(config['linken_port'])}/desktops",
+        data=json.dumps({"uuid": desktop_uuid}).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    with LOCAL.open(request, timeout=20) as response:
+        response.read()
+
+
+def settled(config: dict, desktop_uuid: str, previous: set[str]) -> list[dict] | None:
+    """The browsers of a desktop after a switch, once Linken stops returning the previous ones."""
+    last = None
+    for _ in range(8):
+        time.sleep(1.5)
+        try:
+            viewing, sessions, _rows = read_viewed(config)
+        except (OSError, ValueError):
+            last = None
+            continue
+        ids = {str(s["uuid"]) for s in sessions}
+        if viewing["uuid"] != desktop_uuid or (ids and ids == previous):
+            last = None
+            continue
+        # The same answer twice means the list has finished loading.
+        if ids and ids == last:
+            return sessions
+        last = ids
+    return [] if last == set() else None
+
+
+def unnamed(programs: str, known: dict) -> set[str]:
+    """Browsers running on this VPS that are in no desktop read so far, such as newly created ones."""
+    names = {plain(key) for key in known["sessions"]}
+    found = []
+    for line in programs.splitlines():
+        end = 0
+        for match in BROWSER_ID.finditer(line):
+            found.append((match.group(), line[end : match.start()][-12:]))
+            end = match.end()
+    # Other ids can be in a command line too. Only trust the spot where known browsers have theirs.
+    spots = {before for key, before in found if key in names}
+    return {key for key, before in found if before in spots and key not in names}
+
+
+def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
+    """The desktop Linken is viewing, and the browsers open on this VPS in every desktop."""
+    home, sessions, desktops = read_viewed(config)
+    known = remember(home, sessions)
     stopped = {str(s["uuid"]) for s in sessions if not is_open(s)}
     programs = command_lines(local_processes())
+
+    def unseen() -> list[dict]:
+        return [d for d in desktops if str(d["uuid"]) not in known["desktops"]]
+
+    # Look into the other desktops only when needed: never read, a new browser, or names that may be old.
+    others = sorted((d for d in desktops if str(d["uuid"]) != home["uuid"]), key=lambda d: d not in unseen())
+    new = {key for key in unnamed(programs, known) if TRIES[key] < 3}
+    unread = [d for d in unseen() if TRIES[str(d["uuid"])] < 3]
+    old = time.time() - known.get("read_at", 0) > float(config["refresh_hours"]) * 3600
+    rested = time.monotonic() - LAST_LOOK.get("at", float("-inf")) >= 120
+    targets = (others if old or new else unread) if rested else []
+    if targets and home["uuid"]:
+        LAST_LOOK["at"] = time.monotonic()
+        TRIES.update(new)
+        say(f"Reading the other Linken desktops for a moment, then back to {home['name']}.")
+        previous = {str(s["uuid"]) for s in sessions}
+        try:
+            for target in targets:
+                if new and not old and not unseen() and not new & unnamed(programs, known):
+                    break
+                TRIES[str(target["uuid"])] += 1
+                switch(config, str(target["uuid"]))
+                rows = settled(config, str(target["uuid"]), previous)
+                if rows is None:
+                    say(f"  Linken did not finish loading {target.get('name')}. Trying again later.")
+                    continue
+                previous = {str(s["uuid"]) for s in rows}
+                known = remember(describe(target), rows)
+                stopped |= {str(s["uuid"]) for s in rows if not is_open(s)}
+        except (OSError, ValueError) as error:
+            say(f"  Linken did not switch desktops: {error}")
+        finally:
+            try:
+                switch(config, home["uuid"])
+            except OSError as error:
+                say(f"  Could not go back to {home['name']}: {error}")
+        if old:
+            known["read_at"] = time.time()
+            save_known(known)
+
     browsers = [
         {"uuid": key, "name": s["name"], "desktop": known["desktops"][s["desktop"]]}
         for key, s in known["sessions"].items()
         if key not in stopped and plain(key) in programs
     ]
-    unseen = [str(d.get("name")) for d in desktops if str(d.get("uuid") or "") not in known["desktops"]]
-    return {**viewing, "unseen": unseen}, browsers
+    return {**home, "unseen": [str(d.get("name")) for d in unseen()], "unnamed": len(unnamed(programs, known))}, browsers
 
 
 def send(config: dict, desktop: dict | None, browsers: list[dict]) -> None:
@@ -235,7 +337,9 @@ def tick(config: dict) -> None:
         parts = ", ".join(f"{name}: {count}" for name, count in per_desktop.most_common())
         say(f"{config['vps']}: sent {len(browsers)} open on this VPS. {parts}")
         if desktop["unseen"]:
-            say(f"  Not read yet: {', '.join(desktop['unseen'])}. View each one in Linken until it leaves this list.")
+            say(f"  Not read yet: {', '.join(desktop['unseen'])}.")
+        if desktop["unnamed"]:
+            say(f"  {desktop['unnamed']} more open here, but Linken gave no name for them yet.")
 
 
 def check(config: dict) -> None:
