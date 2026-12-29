@@ -1,0 +1,2 @@
+# Keep Windows line endings, also in GitHub's ZIP download. Batch files can break without them.
+*.bat -text

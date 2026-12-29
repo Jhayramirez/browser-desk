@@ -1,0 +1,5 @@
+# Holds the desk key and VPS name. Never commit it.
+config.json
+
+.python/
+__pycache__/
