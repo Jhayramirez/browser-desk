@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parent / "config.json"
+KNOWN = CONFIG.with_name("known.json")
 DEFAULTS = {
     "vps": "",
     "desk_id": "",
@@ -119,14 +120,42 @@ def command_lines(processes: list[dict]) -> str:
     return "\n".join(plain(p.get("CommandLine")) for p in processes)
 
 
+def load_known() -> dict:
+    try:
+        known = json.loads(KNOWN.read_text(encoding="utf-8"))
+        if isinstance(known["desktops"], dict) and isinstance(known["sessions"], dict):
+            return known
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"desktops": {}, "sessions": {}}
+
+
+def remember(desktop: dict, sessions: list[dict]) -> dict:
+    """Linken only names the browsers of the desktop it is viewing, so keep the names of every desktop seen."""
+    known = load_known()
+    before = json.dumps(known, sort_keys=True)
+    here = desktop["uuid"]
+    known["desktops"][here] = desktop
+    known["sessions"] = {key: s for key, s in known["sessions"].items() if s["desktop"] != here}
+    for s in sessions:
+        known["sessions"][str(s["uuid"])] = {"name": str(s.get("name") or "Untitled"), "desktop": here}
+    if json.dumps(known, sort_keys=True) != before:
+        fresh = KNOWN.with_suffix(".tmp")
+        fresh.write_text(json.dumps(known), encoding="utf-8")
+        fresh.replace(KNOWN)
+    return known
+
+
 def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
-    """The desktop Linken is viewing, and the browsers open in it."""
+    """The desktop Linken is viewing, and the browsers open on this VPS in every desktop seen so far."""
+    desktops: list[dict] = []
 
     def active() -> dict:
-        desktops = linken(config, "/desktops")
-        if not isinstance(desktops, list):
+        answer = linken(config, "/desktops")
+        if not isinstance(answer, list):
             raise ValueError("Linken did not return its desktops.")
-        return next((d for d in desktops if isinstance(d, dict) and d.get("is_active")), {})
+        desktops[:] = [d for d in answer if isinstance(d, dict)]
+        return next((d for d in desktops if d.get("is_active")), {})
 
     desktop = active()
     sessions = linken(config, "/sessions")
@@ -137,19 +166,22 @@ def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
         raise ValueError("The Linken team was just switched. Reading again next time.")
 
     # Linken lists what the whole team has running, on every VPS. Keep only the ones on this machine.
-    running = [s for s in sessions if isinstance(s, dict) and s.get("uuid") and is_open(s)]
-    programs = command_lines(local_processes())
-    browsers = [
-        {"uuid": str(s["uuid"]), "name": str(s.get("name") or "Untitled")}
-        for s in running
-        if plain(s["uuid"]) in programs
-    ]
-    return {
+    sessions = [s for s in sessions if isinstance(s, dict) and s.get("uuid")]
+    viewing = {
         "uuid": str(desktop.get("uuid") or ""),
         "name": str(desktop.get("name") or ""),
         "team": str(desktop.get("team_name") or ""),
-        "running": len(running),
-    }, browsers
+    }
+    known = remember(viewing, sessions)
+    stopped = {str(s["uuid"]) for s in sessions if not is_open(s)}
+    programs = command_lines(local_processes())
+    browsers = [
+        {"uuid": key, "name": s["name"], "desktop": known["desktops"][s["desktop"]]}
+        for key, s in known["sessions"].items()
+        if key not in stopped and plain(key) in programs
+    ]
+    unseen = [str(d.get("name")) for d in desktops if str(d.get("uuid") or "") not in known["desktops"]]
+    return {**viewing, "unseen": unseen}, browsers
 
 
 def send(config: dict, desktop: dict | None, browsers: list[dict]) -> None:
@@ -199,10 +231,11 @@ def tick(config: dict) -> None:
         return
 
     if desktop is not None:
-        say(
-            f"{config['vps']}: sent {len(browsers)} open here ({desktop['running']} running in the whole team), "
-            f"{desktop['name'] or 'unknown'}, team {desktop['team'] or 'unknown'}"
-        )
+        per_desktop = Counter(f"{b['desktop']['name']} ({b['desktop']['team']})" for b in browsers)
+        parts = ", ".join(f"{name}: {count}" for name, count in per_desktop.most_common())
+        say(f"{config['vps']}: sent {len(browsers)} open on this VPS. {parts}")
+        if desktop["unseen"]:
+            say(f"  Not read yet: {', '.join(desktop['unseen'])}. View each one in Linken until it leaves this list.")
 
 
 def check(config: dict) -> None:

@@ -1,5 +1,9 @@
 # Holds the desk key and VPS name. Never commit it.
 config.json
 
+# Browser names per Linken desktop.
+known.json
+known.tmp
+
 .python/
 __pycache__/
