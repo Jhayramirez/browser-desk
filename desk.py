@@ -232,8 +232,10 @@ def unnamed(programs: str, known: dict) -> set[str]:
     return {key for key, before in found if before in spots and key not in names}
 
 
-def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
+def read_linken(config: dict, full: bool = False) -> tuple[dict | None, list[dict]]:
     """The desktop Linken is viewing, and the browsers open on this VPS in every desktop."""
+    if full:
+        TRIES.clear()
     home, sessions, desktops = read_viewed(config)
     known = remember(home, sessions)
     stopped = {str(s["uuid"]) for s in sessions if not is_open(s)}
@@ -246,8 +248,8 @@ def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
     others = sorted((d for d in desktops if str(d["uuid"]) != home["uuid"]), key=lambda d: d not in unseen())
     new = {key for key in unnamed(programs, known) if TRIES[key] < 3}
     unread = [d for d in unseen() if TRIES[str(d["uuid"])] < 3]
-    old = time.time() - known.get("read_at", 0) > float(config["refresh_hours"]) * 3600
-    rested = time.monotonic() - LAST_LOOK.get("at", float("-inf")) >= 120
+    old = full or time.time() - known.get("read_at", 0) > float(config["refresh_hours"]) * 3600
+    rested = full or time.monotonic() - LAST_LOOK.get("at", float("-inf")) >= 120
     targets = (others if old or new else unread) if rested else []
     if targets and home["uuid"]:
         LAST_LOOK["at"] = time.monotonic()
@@ -283,15 +285,21 @@ def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
         for key, s in known["sessions"].items()
         if key not in stopped and plain(key) in programs
     ]
-    return {**home, "unseen": [str(d.get("name")) for d in unseen()], "unnamed": len(unnamed(programs, known))}, browsers
+    return {
+        **home,
+        "unseen": [str(d.get("name")) for d in unseen()],
+        "unnamed": len(unnamed(programs, known)),
+        "scanned": full,
+    }, browsers
 
 
-def send(config: dict, desktop: dict | None, browsers: list[dict]) -> None:
+def send(config: dict, desktop: dict | None, browsers: list[dict]) -> dict:
     body = {
         "desk_id": config["desk_id"],
         "vps": config["vps"],
         "linken_ok": desktop is not None,
         "local_only": True,
+        "scanned": bool(desktop and desktop["scanned"]),
         "desktop": desktop,
         "browsers": browsers,
     }
@@ -306,31 +314,32 @@ def send(config: dict, desktop: dict | None, browsers: list[dict]) -> None:
         },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
-        json.loads(response.read().decode("utf-8"))
+        return json.loads(response.read().decode("utf-8"))
 
 
 def say(message: str) -> None:
     print(f"{time.strftime('%H:%M:%S')}  {message}", flush=True)
 
 
-def tick(config: dict) -> None:
+def tick(config: dict, full: bool = False) -> bool:
+    """Report once. True when 21snaps asks this VPS for a full scan."""
     try:
-        desktop, browsers = read_linken(config)
+        desktop, browsers = read_linken(config, full)
     except (OSError, ValueError) as error:
         desktop, browsers = None, []
         say(f"Linken: {error}")
 
     try:
-        send(config, desktop, browsers)
+        answer = send(config, desktop, browsers)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             say("21snaps refused the desk key. Close this and run rename.bat.")
         else:
             say(f"21snaps returned {error.code}. Trying again soon.")
-        return
+        return False
     except (OSError, ValueError) as error:
         say(f"Could not reach 21snaps: {error}. Trying again soon.")
-        return
+        return False
 
     if desktop is not None:
         per_desktop = Counter(f"{b['desktop']['name']} ({b['desktop']['team']})" for b in browsers)
@@ -340,6 +349,7 @@ def tick(config: dict) -> None:
             say(f"  Not read yet: {', '.join(desktop['unseen'])}.")
         if desktop["unnamed"]:
             say(f"  {desktop['unnamed']} more open here, but Linken gave no name for them yet.")
+    return bool(answer.get("scan"))
 
 
 def check(config: dict) -> None:
@@ -376,7 +386,9 @@ def main() -> None:
     print(f"\nBrowser desk is running as {config['vps']}. Keep this window open.\n")
     while True:
         try:
-            tick(config)
+            if tick(config):
+                say("21snaps asked for a scan.")
+                tick(config, full=True)
         except Exception as error:  # Keep reporting, whatever one round did.
             say(f"Something went wrong: {error}")
         time.sleep(max(10, int(config["every_seconds"])))
