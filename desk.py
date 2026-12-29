@@ -89,6 +89,36 @@ def is_open(session: dict) -> bool:
     return status in OPEN_STATUSES or bool(session.get("debug_port"))
 
 
+def local_processes() -> list[dict]:
+    """Name and command line of every program running on this machine."""
+    command = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | Select-Object Name,CommandLine)"
+    )
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+        return json.loads(done.stdout.decode("utf-8", "replace"))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Could not read the programs running on this VPS: {error}") from error
+
+
+def plain(value) -> str:
+    return str(value or "").lower().replace("-", "")
+
+
+def command_lines(processes: list[dict]) -> str:
+    browsers = [p for p in processes if str(p.get("Name") or "").lower() == "ls.exe"]
+    # Windows hides the command line of programs that another user or an administrator started.
+    if browsers and not any(p.get("CommandLine") for p in browsers):
+        raise ValueError("Windows is hiding the Linken browsers. Right-click run.bat > Run as administrator.")
+    return "\n".join(plain(p.get("CommandLine")) for p in processes)
+
+
 def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
     """The desktop Linken is viewing, and the browsers open in it."""
 
@@ -106,15 +136,19 @@ def read_linken(config: dict) -> tuple[dict | None, list[dict]]:
     if active().get("uuid") != desktop.get("uuid"):
         raise ValueError("The Linken team was just switched. Reading again next time.")
 
+    # Linken lists what the whole team has running, on every VPS. Keep only the ones on this machine.
+    running = [s for s in sessions if isinstance(s, dict) and s.get("uuid") and is_open(s)]
+    programs = command_lines(local_processes())
     browsers = [
         {"uuid": str(s["uuid"]), "name": str(s.get("name") or "Untitled")}
-        for s in sessions
-        if isinstance(s, dict) and s.get("uuid") and is_open(s)
+        for s in running
+        if plain(s["uuid"]) in programs
     ]
     return {
         "uuid": str(desktop.get("uuid") or ""),
         "name": str(desktop.get("name") or ""),
         "team": str(desktop.get("team_name") or ""),
+        "running": len(running),
     }, browsers
 
 
@@ -123,6 +157,7 @@ def send(config: dict, desktop: dict | None, browsers: list[dict]) -> None:
         "desk_id": config["desk_id"],
         "vps": config["vps"],
         "linken_ok": desktop is not None,
+        "local_only": True,
         "desktop": desktop,
         "browsers": browsers,
     }
@@ -164,27 +199,10 @@ def tick(config: dict) -> None:
         return
 
     if desktop is not None:
-        say(f"{config['vps']}: sent {len(browsers)} open, team {desktop['team'] or desktop['name'] or 'unknown'}")
-
-
-def local_processes() -> list[dict]:
-    """Name and command line of every program running on this machine."""
-    command = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-        "ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | Select-Object Name,CommandLine)"
-    )
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", command], capture_output=True, timeout=120, check=True
-    )
-    return json.loads(done.stdout.decode("utf-8", "replace"))
-
-
-def listening(port) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
-            return True
-    except (OSError, ValueError, OverflowError):
-        return False
+        say(
+            f"{config['vps']}: sent {len(browsers)} open here ({desktop['running']} running in the whole team), "
+            f"{desktop['name'] or 'unknown'}, team {desktop['team'] or 'unknown'}"
+        )
 
 
 def check(config: dict) -> None:
@@ -195,21 +213,14 @@ def check(config: dict) -> None:
         print(f"  {'*' if item.get('is_active') else ' '} {item.get('name')}  |  team: {item.get('team_name')}")
 
     opened = [item for item in sessions if is_open(item)]
-    ports = [item["debug_port"] for item in opened if item.get("debug_port")]
     print(f"\nSessions in this desktop: {len(sessions)}")
     print("By status:", dict(Counter(str(item.get("status")) for item in sessions)))
-    print("Counted as open:", len(opened))
-    print("  with a debug port:", len(ports))
-    print("  debug port answers on this VPS:", sum(listening(port) for port in ports))
-
-    try:
-        processes = local_processes()
-        text = "\n".join(str(p.get("CommandLine") or "") for p in processes).lower().replace("-", "")
-        here = [item for item in opened if str(item.get("uuid") or "?").lower().replace("-", "") in text]
-        print("  uuid found in a program on this VPS:", len(here))
-        print("\nMost common programs:", dict(Counter(p.get("Name") for p in processes).most_common(8)))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print("  could not read the running programs:", error)
+    processes = local_processes()
+    programs = command_lines(processes)
+    here = [item for item in opened if item.get("uuid") and plain(item["uuid"]) in programs]
+    print("Running in the whole team:", len(opened))
+    print("Open on this VPS:", len(here))
+    print("\nMost common programs:", dict(Counter(p.get("Name") for p in processes).most_common(8)))
 
     print("\nFields per session:", ", ".join(sorted({key for item in sessions for key in item})))
 
@@ -221,7 +232,7 @@ def main() -> None:
         try:
             check(config)
         except (OSError, ValueError) as error:
-            print(f"Linken did not answer on port {config['linken_port']}: {error}")
+            print(f"The check stopped (Linken port {config['linken_port']}): {error}")
         return
 
     config = setup(config, rename=mode == "rename")
